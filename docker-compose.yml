@@ -1,0 +1,61 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: slotmatrix-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-slotmatrix}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-slotmatrix_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-slotmatrix}
+    ports:
+      - "${POSTGRES_PORT:-5440}:5432"
+    volumes:
+      - slotmatrix_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slotmatrix} -d ${POSTGRES_DB:-slotmatrix}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: slotmatrix-redis
+    ports:
+      - "${REDIS_PORT:-6383}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    container_name: slotmatrix-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      API_PORT: 8085
+      DATABASE_URL: postgres://${POSTGRES_USER:-slotmatrix}:${POSTGRES_PASSWORD:-slotmatrix_dev}@postgres:5432/${POSTGRES_DB:-slotmatrix}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      AUTO_SEED: ${AUTO_SEED:-true}
+    ports:
+      - "${API_PORT:-8085}:8085"
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8085}
+    container_name: slotmatrix-web
+    depends_on:
+      - api
+    ports:
+      - "${WEB_PORT:-5177}:80"
+
+volumes:
+  slotmatrix_pgdata:
