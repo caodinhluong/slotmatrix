@@ -1,6 +1,10 @@
 .env
 node_modules/
 dist/
-.DS_Store
+bin/
+*.cov
 *.log
-slotmatrix-api
+.DS_Store
+test-results/
+playwright-report/
+coverage/

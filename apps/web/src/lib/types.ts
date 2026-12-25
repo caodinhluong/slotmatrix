@@ -1,3 +1,17 @@
+export type ClinicRole = "VIEWER" | "RECEPTIONIST" | "CLINIC_ADMIN";
+
+export interface AuthUser {
+  id: number;
+  email: string;
+  fullName: string;
+  role: ClinicRole;
+}
+
+export interface AuthSession {
+  token: string;
+  user: AuthUser;
+}
+
 export interface Specialist {
   id: number;
   name: string;
@@ -114,6 +128,65 @@ export interface CommissionsResponse {
     amountVnd: number;
     createdAt: string;
   }>;
+}
+
+export interface WaitlistEntry {
+  id: number;
+  customerName: string;
+  customerPhone: string;
+  serviceId: number;
+  serviceName: string;
+  preferredDate: string;
+  preferredWindow: string;
+  notes: string;
+  status: "WAITING" | "BOOKED" | "CANCELLED";
+  createdAt: string;
+}
+
+export interface WaitlistMatch {
+  id: number;
+  customerName: string;
+  customerPhone: string;
+  preferredWindow: string;
+}
+
+export interface ResourceUtilizationMetric {
+  resourceId: number;
+  resourceName: string;
+  category: "SPECIALIST" | "ROOM" | "EQUIPMENT";
+  bookingsCount: number;
+  treatmentMinutes: number;
+  bufferMinutes: number;
+  occupiedMinutes: number;
+  capacityMinutes: number;
+  utilizationPct: number;
+  revenueVnd: number;
+  bottleneck: boolean;
+}
+
+export interface UtilizationReport {
+  date: string;
+  businessDayMinutes: number;
+  activeBookingsCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  totalRevenueVnd: number;
+  avgSpecialistUtilPct: number;
+  avgRoomUtilPct: number;
+  avgEquipmentUtilPct: number;
+  specialists: ResourceUtilizationMetric[];
+  rooms: ResourceUtilizationMetric[];
+  equipment: ResourceUtilizationMetric[];
+}
+
+export interface AuditLogItem {
+  id: number;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  entityId: string;
+  summary: string;
+  createdAt: string;
 }
 
 export interface RaceTestResult {

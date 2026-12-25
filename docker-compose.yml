@@ -41,9 +41,15 @@ services:
       API_PORT: 8085
       DATABASE_URL: postgres://${POSTGRES_USER:-slotmatrix}:${POSTGRES_PASSWORD:-slotmatrix_dev}@postgres:5432/${POSTGRES_DB:-slotmatrix}?sslmode=disable
       REDIS_ADDR: redis:6379
+      JWT_SECRET: ${JWT_SECRET:-slotmatrix-v2-dev-jwt-secret-change-in-prod}
       AUTO_SEED: ${AUTO_SEED:-true}
     ports:
       - "${API_PORT:-8085}:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8085/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   web:
     build:

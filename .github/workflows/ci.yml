@@ -1,4 +1,4 @@
-name: CI
+name: SlotMatrix v2.0 CI
 
 on:
   push:
@@ -7,34 +7,126 @@ on:
     branches: [main]
 
 jobs:
-  go-test:
+  go-unit-integration-stress:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/api
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: slotmatrix
+          POSTGRES_PASSWORD: slotmatrix_dev
+          POSTGRES_DB: slotmatrix
+        ports:
+          - 5440:5432
+        options: >-
+          --health-cmd "pg_isready -U slotmatrix -d slotmatrix"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6383:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
-      - name: Tidy & Run Go unit tests
-        run: |
-          go mod tidy
-          go test -v ./...
-      - name: Build Go binary
-        run: go build ./cmd/server
+          go-version: '1.23'
 
-  web-build:
+      - name: Go Vet & Layer 1 Unit Tests + Coverage
+        working-directory: apps/api
+        run: |
+          go vet ./...
+          go test -v -race -count=1 -coverprofile=unit.cov ./internal/auth ./internal/engine ./internal/csvx ./internal/lock
+          go tool cover -func=unit.cov | tail -n 1
+
+      - name: Layers 3 & 4 — Real PostgreSQL 16 (btree_gist) + Redis 7 Lua Integration & Stress
+        working-directory: apps/api
+        env:
+          SLOTMATRIX_TEST_DB_URL: postgres://slotmatrix:slotmatrix_dev@127.0.0.1:5440/slotmatrix?sslmode=disable
+          SLOTMATRIX_TEST_REDIS_ADDR: 127.0.0.1:6383
+        run: go test -v -count=1 ./internal/server
+
+  web-check-and-e2e:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/web
+    needs: go-unit-integration-stress
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: slotmatrix
+          POSTGRES_PASSWORD: slotmatrix_dev
+          POSTGRES_DB: slotmatrix
+        ports:
+          - 5440:5432
+        options: >-
+          --health-cmd "pg_isready -U slotmatrix -d slotmatrix"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6383:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-      - name: Install dependencies
-        run: npm install
-      - name: Typecheck & Production build
-        run: npm run build
+          node-version: '22'
+
+      - name: Build Go 1.23 API Binary
+        working-directory: apps/api
+        run: CGO_ENABLED=0 go build -o /tmp/slotmatrix-api ./cmd/server
+
+      - name: Layer 2 — React 19 Vitest, Typecheck & Production Build
+        working-directory: apps/web
+        env:
+          VITE_API_URL: http://127.0.0.1:8085
+        run: |
+          npm install
+          npx playwright install chromium
+          npm test
+          npm run typecheck
+          npm run build
+
+      - name: Layer 5 — Full-Stack Chromium E2E Journeys
+        run: |
+          set -euo pipefail
+          API_PORT=8085 \
+          DATABASE_URL="postgres://slotmatrix:slotmatrix_dev@127.0.0.1:5440/slotmatrix?sslmode=disable" \
+          REDIS_ADDR="127.0.0.1:6383" \
+          JWT_SECRET="slotmatrix-v2-dev-jwt-secret-change-in-prod" \
+          AUTO_SEED=true \
+          /tmp/slotmatrix-api >/tmp/api.log 2>&1 &
+          API_PID=$!
+
+          (cd apps/web && npx vite preview --host 127.0.0.1 --port 5177 --strictPort >/tmp/web.log 2>&1) &
+          WEB_PID=$!
+          trap 'kill $WEB_PID $API_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:8085/health | grep -q '"btreeGist":true'; then break; fi
+            sleep 0.25
+          done
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:5177/ >/dev/null 2>&1; then break; fi
+            sleep 0.25
+          done
+
+          cd apps/web
+          E2E_BASE_URL=http://127.0.0.1:5177 npx playwright test --reporter=list

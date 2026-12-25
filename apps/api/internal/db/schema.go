@@ -5,11 +5,23 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/caodinhluong/slotmatrix/internal/auth"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const SchemaSQL = `
 CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE SEQUENCE IF NOT EXISTS booking_code_seq START WITH 1000 INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('VIEWER', 'RECEPTIONIST', 'CLINIC_ADMIN')),
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE IF NOT EXISTS specialists (
     id SERIAL PRIMARY KEY,
@@ -117,7 +129,59 @@ CREATE TABLE IF NOT EXISTS commission_entries (
     amount_vnd BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS waitlist_entries (
+    id SERIAL PRIMARY KEY,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL DEFAULT '',
+    service_id INT NOT NULL REFERENCES services(id),
+    preferred_date TEXT NOT NULL,
+    preferred_window TEXT NOT NULL DEFAULT 'ANYTIME',
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'WAITING' CHECK (status IN ('WAITING', 'BOOKED', 'CANCELLED')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_waitlist_service_date ON waitlist_entries(service_id, preferred_date, status);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id SERIAL PRIMARY KEY,
+    actor_email TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_id TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
 `
+
+func ResetAndReseed(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, SchemaSQL); err != nil {
+		return fmt.Errorf("apply schema: %w", err)
+	}
+	_, err := pool.Exec(ctx, `
+		TRUNCATE TABLE
+			audit_logs,
+			waitlist_entries,
+			commission_entries,
+			package_ledger_entries,
+			bookings,
+			customer_packages,
+			services,
+			equipment,
+			rooms,
+			specialists,
+			users
+		RESTART IDENTITY CASCADE;
+		ALTER SEQUENCE booking_code_seq RESTART WITH 1000;
+	`)
+	if err != nil {
+		return fmt.Errorf("truncate tables: %w", err)
+	}
+	return InitAndSeed(ctx, pool, true)
+}
 
 func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 	if _, err := pool.Exec(ctx, SchemaSQL); err != nil {
@@ -125,6 +189,35 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 	}
 	if !autoSeed {
 		return nil
+	}
+
+	// 1. Seed 3-tier clinic RBAC demo users idempotently
+	var userCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&userCount); err != nil {
+		return err
+	}
+	if userCount == 0 {
+		adminHash, err := auth.HashPassword("Admin@2026")
+		if err != nil {
+			return err
+		}
+		deskHash, err := auth.HashPassword("Desk@2026")
+		if err != nil {
+			return err
+		}
+		viewerHash, err := auth.HashPassword("Viewer@2026")
+		if err != nil {
+			return err
+		}
+		_, err = pool.Exec(ctx, `
+			INSERT INTO users (email, full_name, role, password_hash) VALUES
+			('admin@slotmatrix.dev', 'Dr. Nguyen Minh Chau (Clinic Director)', 'CLINIC_ADMIN', $1),
+			('desk@slotmatrix.dev', 'Tran Ngoc Mai (Front Desk)', 'RECEPTIONIST', $2),
+			('viewer@slotmatrix.dev', 'Le Quang Vinh (Finance Auditor)', 'VIEWER', $3)
+		`, adminHash, deskHash, viewerHash)
+		if err != nil {
+			return err
+		}
 	}
 
 	var count int
@@ -141,7 +234,7 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 	}
 	defer tx.Rollback(ctx)
 
-	// 1. Specialists
+	// 2. Specialists
 	_, err = tx.Exec(ctx, `
 		INSERT INTO specialists (name, title, skill_tags, commission_rate, color_hex) VALUES
 		('Dr. Nguyen Minh Chau', 'Lead Dermatologist', ARRAY['LASER','HIFU','DERM'], 0.25, '#6366f1'),
@@ -153,7 +246,7 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 		return err
 	}
 
-	// 2. Rooms
+	// 3. Rooms
 	_, err = tx.Exec(ctx, `
 		INSERT INTO rooms (name, room_type, floor) VALUES
 		('VIP Laser Suite 01', 'LASER_SUITE', 'Floor 2'),
@@ -165,7 +258,7 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 		return err
 	}
 
-	// 3. Equipment (Shared Bottleneck Resources!)
+	// 4. Equipment (Shared Bottleneck Resources!)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO equipment (name, equipment_type, serial_code) VALUES
 		('PicoSure Pro Laser #1', 'PICOSURE', 'PS-PRO-2025-01'),
@@ -176,7 +269,7 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 		return err
 	}
 
-	// 4. Services (each with treatment duration + sterilization buffer!)
+	// 5. Services (each with treatment duration + sterilization buffer!)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO services (name, category, duration_minutes, buffer_minutes, required_skill_tag, required_room_type, required_equip_type, price_vnd) VALUES
 		('PicoSure Pro Laser Toning', 'Laser', 45, 15, 'LASER', 'LASER_SUITE', 'PICOSURE', 3200000),
@@ -188,7 +281,7 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 		return err
 	}
 
-	// 5. Customer Treatment Packages + Initial Purchase Ledger
+	// 6. Customer Treatment Packages + Initial Purchase Ledger
 	_, err = tx.Exec(ctx, `
 		INSERT INTO customer_packages (customer_name, customer_phone, service_id, package_name, total_sessions, remaining_sessions, price_per_session_vnd) VALUES
 		('Nguyen Thao Linh', '0903-888-112', 1, '10-Session PicoSure Melasma Protocol', 10, 7, 2400000),
@@ -212,9 +305,10 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 		return err
 	}
 
-	// 6. Seed 4 realistic bookings for TODAY (UTC day 09:00..19:00 timeline)
+	// 7. Seed 4 realistic bookings for TODAY (UTC day 09:00..19:00 timeline)
 	now := time.Now().UTC()
 	base := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	todayStr := base.Format("2006-01-02")
 
 	type seedB struct {
 		code       string
@@ -266,7 +360,6 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 			return err
 		}
 
-		// Seed commission ledger entries for the already-completed booking
 		if b.status == "COMPLETED" {
 			_, err = tx.Exec(ctx, `
 				INSERT INTO commission_entries (booking_id, recipient_name, recipient_role, specialist_id, base_value_vnd, rate, amount_vnd)
@@ -278,6 +371,24 @@ func InitAndSeed(ctx context.Context, pool *pgxpool.Pool, autoSeed bool) error {
 				return err
 			}
 		}
+	}
+
+	// 8. Seed initial waitlist entries + system audit entry
+	_, err = tx.Exec(ctx, `
+		INSERT INTO waitlist_entries (customer_name, customer_phone, service_id, preferred_date, preferred_window, notes, status) VALUES
+		('Dang Thu Ha (VIP)', '0908-777-211', 1, $1, 'AFTERNOON', 'Waiting for PicoSure Laser slot cancellation', 'WAITING'),
+		('Hoang Gia Bao', '0912-333-890', 2, $1, 'MORNING', 'Interested in Ultherapy Prime Lifting', 'WAITING')
+	`, todayStr)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO audit_logs (actor_email, actor_role, action, entity_id, summary) VALUES
+		('admin@slotmatrix.dev', 'CLINIC_ADMIN', 'SYSTEM_SEED', 'SLOTMATRIX-V2', 'Initialized 4 specialists, 4 rooms, 3 shared machines, 3 packages, 4 bookings, and 2 waitlist entries.')
+	`)
+	if err != nil {
+		return err
 	}
 
 	return tx.Commit(ctx)

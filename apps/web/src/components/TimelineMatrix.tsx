@@ -127,6 +127,7 @@ export default function TimelineMatrix({
                     <React.Fragment key={b.id}>
                       <button
                         type="button"
+                        data-testid={`booking-block-${b.bookingCode}`}
                         onClick={() => onSelectBooking(b)}
                         style={{
                           left: `${leftPct}%`,
